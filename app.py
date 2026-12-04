@@ -14,7 +14,6 @@
 """
 import gzip
 import hashlib
-import http.client
 import json
 import os
 import random
@@ -45,9 +44,6 @@ HEALTH_CACHE = {"ts": None, "data": {}}
 # 健康检查专用 User-Agent: /r/ 跳转分支见到它不写点击日志,
 # 否则每 10 分钟一次的检查会把真实点击统计冲坏.
 HEALTH_UA = "YuntuiHealthCheck/1.0"
-# 健康检查要验的短链域名, 默认线上站; 仅本地测试时用环境变量覆盖.
-YUNTUI_BASE = os.environ.get("YUNTUI_BASE",
-                             "https://aijiajiaguo.pythonanywhere.com").rstrip("/")
 
 
 def load_json(path, default):
@@ -167,35 +163,25 @@ def compute_stats():
 
 
 def check_health():
-    """逐条验自己的短链是否活着, 结果缓存 10 分钟.
+    """进程内验短链是否活着, 结果缓存 10 分钟.
 
-    不再直接抓夸克落地页: 服务器发出的非浏览器请求会被夸克拦截,
-    导致全部误判死链. 改为 GET 自身 /r/<code>, 不跟随跳转:
-    返回 3xx 且 Location 是夸克链接即算活, 验的是读者点链接时
-    真实走的路径. 用 http.client 直接读响应 (urllib 默认跟随跳转,
-    302 会被吞掉, 判断不可靠).
+    不发任何 HTTP 请求: 服务器连自己的公网地址都访问不了
+    (免费账号出站要走代理, 直接连被拒), 上一版的网络自查在
+    服务器上全判死. 改为按 /r/<code> 分支返回 302 的条件直接
+    判断: code 存在且 target 以 http(s):// 开头即算活.
+    取舍: 夸克分享本身真失效时仍判活 (只验短链层).
     """
     now = datetime.now(TZ)
     if HEALTH_CACHE["ts"] and (now - HEALTH_CACHE["ts"]).total_seconds() < 600:
         return HEALTH_CACHE["data"]
     links = load_json(LINKS_PATH, {})
     result = {}
-    base = urlparse(YUNTUI_BASE)
-    conn_cls = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
     for code, v in links.items():
         target = v.get("target", "")
-        alive, status = False, None
-        try:
-            conn = conn_cls(base.hostname, base.port, timeout=8)
-            conn.request("GET", "/r/" + code, headers={"User-Agent": HEALTH_UA})
-            resp = conn.getresponse()
-            loc = resp.getheader("Location") or ""
-            status = resp.status
-            alive = resp.status in (301, 302, 303, 307, 308) and loc.startswith("https://pan.quark.cn/s/")
-            resp.read()
-            conn.close()
-        except Exception as e:
-            status = str(e)[:80]
+        if target.startswith(("http://", "https://")):
+            alive, status = True, 302
+        else:
+            alive, status = False, "target 不是 http(s) 链接"
         result[code] = {"alive": alive, "status": status, "target": target,
                         "title": v.get("title", ""), "channel": v.get("channel", ""),
                         "account": v.get("account", "")}
