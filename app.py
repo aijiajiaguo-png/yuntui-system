@@ -14,6 +14,7 @@
 """
 import gzip
 import hashlib
+import http.client
 import json
 import os
 import random
@@ -40,6 +41,13 @@ except Exception:
 
 LOCK = threading.Lock()
 HEALTH_CACHE = {"ts": None, "data": {}}
+
+# 健康检查专用 User-Agent: /r/ 跳转分支见到它不写点击日志,
+# 否则每 10 分钟一次的检查会把真实点击统计冲坏.
+HEALTH_UA = "YuntuiHealthCheck/1.0"
+# 健康检查要验的短链域名, 默认线上站; 仅本地测试时用环境变量覆盖.
+YUNTUI_BASE = os.environ.get("YUNTUI_BASE",
+                             "https://aijiajiaguo.pythonanywhere.com").rstrip("/")
 
 
 def load_json(path, default):
@@ -159,30 +167,35 @@ def compute_stats():
 
 
 def check_health():
-    """逐条 curl 落地页验活, 结果缓存 10 分钟."""
+    """逐条验自己的短链是否活着, 结果缓存 10 分钟.
+
+    不再直接抓夸克落地页: 服务器发出的非浏览器请求会被夸克拦截,
+    导致全部误判死链. 改为 GET 自身 /r/<code>, 不跟随跳转:
+    返回 3xx 且 Location 是夸克链接即算活, 验的是读者点链接时
+    真实走的路径. 用 http.client 直接读响应 (urllib 默认跟随跳转,
+    302 会被吞掉, 判断不可靠).
+    """
     now = datetime.now(TZ)
     if HEALTH_CACHE["ts"] and (now - HEALTH_CACHE["ts"]).total_seconds() < 600:
         return HEALTH_CACHE["data"]
     links = load_json(LINKS_PATH, {})
     result = {}
+    base = urlparse(YUNTUI_BASE)
+    conn_cls = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
     for code, v in links.items():
         target = v.get("target", "")
         alive, status = False, None
         try:
-            req = urllib.request.Request(target, method="HEAD",
-                                         headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                status = resp.status
-                alive = 200 <= resp.status < 400
-        except Exception:
-            try:
-                req = urllib.request.Request(target, method="GET",
-                                             headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=8) as resp:
-                    status = resp.status
-                    alive = 200 <= resp.status < 400
-            except Exception as e:
-                status = str(e)[:80]
+            conn = conn_cls(base.hostname, base.port, timeout=8)
+            conn.request("GET", "/r/" + code, headers={"User-Agent": HEALTH_UA})
+            resp = conn.getresponse()
+            loc = resp.getheader("Location") or ""
+            status = resp.status
+            alive = resp.status in (301, 302, 303, 307, 308) and loc.startswith("https://pan.quark.cn/s/")
+            resp.read()
+            conn.close()
+        except Exception as e:
+            status = str(e)[:80]
         result[code] = {"alive": alive, "status": status, "target": target,
                         "title": v.get("title", ""), "channel": v.get("channel", ""),
                         "account": v.get("account", "")}
@@ -239,13 +252,15 @@ def handle(method, path, query, headers, body, client_ip):
             item = links.get(code)
             if not item:
                 return _text_body("短链不存在", 404)
-            append_log({
-                "ts": datetime.now(TZ).isoformat(timespec="seconds"),
-                "code": code,
-                "c": query.get("c", [item.get("channel", "")])[0],
-                "ip": client_ip,
-                "ua": ua,
-            })
+            # 健康检查的自查请求不写点击日志, 否则每天多出 ~1440 条假点击.
+            if ua != HEALTH_UA:
+                append_log({
+                    "ts": datetime.now(TZ).isoformat(timespec="seconds"),
+                    "code": code,
+                    "c": query.get("c", [item.get("channel", "")])[0],
+                    "ip": client_ip,
+                    "ua": ua,
+                })
             return 302, {"Location": item["target"], "Content-Length": "0"}, b""
 
         if path == "/":
