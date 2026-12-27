@@ -31,6 +31,14 @@ LINKS_PATH = os.path.join(BASE, "data", "links.json")
 TASKS_PATH = os.path.join(BASE, "data", "tasks.json")
 LOG_PATH = os.path.join(BASE, "logs", "api-access.log")
 DASHBOARD_PATH = os.path.join(BASE, "dashboard.html")
+USAGE_LOG_PATH = os.path.join(BASE, "usage_logs.jsonl")
+USAGE_LOG_MAX_BODY = 16 * 1024
+USAGE_EVENTS = {"install", "run", "apply", "error", "other"}
+USAGE_ERROR_TYPES = {"slider", "captcha", "login", "network", "timeout",
+                     "page_changed", "other"}
+USAGE_COUNT_FIELDS = ("applied", "success", "failed", "skipped", "total",
+                      "messages", "replies", "boss", "zhilian", "job51",
+                      "liepin", "city58")
 
 try:
     from zoneinfo import ZoneInfo
@@ -207,6 +215,80 @@ def _text_body(text, status=200):
                     "Content-Length": str(len(body))}, body
 
 
+def _usage_count(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return max(0, min(int(value), 10000))
+
+
+def sanitize_usage_event(raw):
+    """匿名使用日志严格白名单清洗: 只留枚举/时间/版本/系统/计数,
+    未知字段和一切自由文本(姓名/电话/简历/HR聊天/公司名)一律丢弃."""
+    if not isinstance(raw, dict):
+        return None
+    event = str(raw.get("event", "")).strip().lower()
+    out = {"event": event if event in USAGE_EVENTS else "other"}
+    t = str(raw.get("time", "")).strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?", t):
+        out["time"] = t[:32]
+    version = str(raw.get("version", "")).strip()
+    if re.match(r"^[0-9A-Za-z.\-]{1,20}$", version):
+        out["version"] = version
+    os_name = str(raw.get("os", "")).strip().lower()
+    if os_name.startswith("win"):
+        out["os"] = "windows"
+    elif os_name.startswith(("mac", "darwin")):
+        out["os"] = "macos"
+    elif os_name.startswith("linux"):
+        out["os"] = "linux"
+    elif os_name:
+        out["os"] = "other"
+    counts = {}
+    nested = raw.get("counts") if isinstance(raw.get("counts"), dict) else {}
+    for field in USAGE_COUNT_FIELDS:
+        value = _usage_count(raw.get(field, nested.get(field)))
+        if value is not None:
+            counts[field] = value
+    if counts:
+        out["counts"] = counts
+    raw_errors = raw.get("error_types", raw.get("error_type", []))
+    if isinstance(raw_errors, str):
+        raw_errors = [raw_errors]
+    if isinstance(raw_errors, list):
+        errors = []
+        for item in raw_errors[:10]:
+            name = str(item).strip().lower()
+            name = name if name in USAGE_ERROR_TYPES else "other"
+            if name not in errors:
+                errors.append(name)
+        if errors:
+            out["error_types"] = errors
+    out["received_at"] = datetime.now(TZ).isoformat(timespec="seconds")
+    return out
+
+
+def usage_log_stats():
+    total = 0
+    by_event, by_version = {}, {}
+    last = ""
+    try:
+        with open(USAGE_LOG_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except Exception:
+                    continue
+                total += 1
+                by_event[e.get("event", "other")] = by_event.get(e.get("event", "other"), 0) + 1
+                if e.get("version"):
+                    by_version[e["version"]] = by_version.get(e["version"], 0) + 1
+                last = max(last, e.get("received_at", ""))
+    except FileNotFoundError:
+        pass
+    return {"ok": True, "total": total, "by_event": by_event,
+            "by_version": by_version, "last_received_at": last or None}
+
+
 def handle(method, path, query, headers, body, client_ip):
     """与传输层无关的核心路由, 供自带 HTTP 服务和 wsgi.py 共用.
 
@@ -268,10 +350,36 @@ def handle(method, path, query, headers, body, client_ip):
             return _json_body(check_health())
         if path == "/api/logs":
             return _json_body(list(iter_log_entries())[-50:])
+        if path == "/api/usage-log/stats":
+            token = query.get("token", [""])[0] or headers.get("X-Admin-Token", "")
+            if token != get_token():
+                return _json_body({"ok": False, "error": "token 不对"}, 403)
+            return _json_body(usage_log_stats())
 
         return _text_body("not found", 404)
 
     if method == "POST":
+        # ---- 匿名使用日志上传 (公开, 不走管理 token; 白名单清洗后存) ----
+        if path == "/api/usage-log":
+            if len(body or b"") > USAGE_LOG_MAX_BODY:
+                return _json_body({"ok": False, "error": "请求体过大"}, 413)
+            try:
+                data = json.loads(body.decode("utf-8")) if body else None
+            except Exception:
+                return _json_body({"ok": False, "error": "JSON 无效"}, 400)
+            events = data.get("events") if isinstance(data, dict) else None
+            if events is None:
+                events = [data]
+            if not isinstance(events, list) or len(events) > 50:
+                return _json_body({"ok": False, "error": "events 无效"}, 400)
+            cleaned = [c for c in (sanitize_usage_event(e) for e in events) if c]
+            if cleaned:
+                with LOCK:
+                    with open(USAGE_LOG_PATH, "a", encoding="utf-8") as f:
+                        for entry in cleaned:
+                            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            return _json_body({"ok": True, "accepted": len(cleaned)})
+
         try:
             data = json.loads(body.decode("utf-8")) if body else {}
         except Exception:
